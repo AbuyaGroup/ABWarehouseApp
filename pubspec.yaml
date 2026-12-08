@@ -19,8 +19,9 @@ dependencies:
 
   cupertino_icons: ^1.0.8
 
-  # DITAMBAHIN: buat konek ke Supabase (dipake khusus fitur Stock Opname)
-  supabase_flutter: ^2.8.0
+  # Konek ke API abuya-portal (FastAPI) + simpen token/password login
+  http: ^1.6.0
+  flutter_secure_storage: ^9.2.4
   google_fonts: ^6.2.1
 
   material_ui: any

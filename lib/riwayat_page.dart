@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:abwarehouse/api.dart';
 import 'package:abwarehouse/app_theme.dart';
 import 'package:abwarehouse/ui_kit.dart';
 
@@ -15,8 +15,6 @@ class RiwayatPage extends StatefulWidget {
 }
 
 class RiwayatPageState extends State<RiwayatPage> {
-  final supabase = Supabase.instance.client;
-
   bool loading = true;
   bool online = true;
   List<Map<String, dynamic>> entries = [];
@@ -27,63 +25,25 @@ class RiwayatPageState extends State<RiwayatPage> {
     load();
   }
 
-  /// Ambil nama dari tabel lain; kalau gagal (RLS dll) cukup kosong aja.
-  Future<Map<String, String>> _names(
-    String table,
-    String key,
-    Iterable<dynamic> ids,
-  ) async {
-    if (ids.isEmpty) return {};
-    try {
-      final rows = await supabase
-          .from(table)
-          .select('$key, nama')
-          .inFilter(key, ids.toSet().toList());
-      return {
-        for (final r in rows) r[key].toString(): (r['nama'] ?? '').toString(),
-      };
-    } catch (e) {
-      debugPrint('Gagal ambil nama $table: $e');
-      return {};
-    }
-  }
-
   Future<void> load() async {
     setState(() => loading = true);
     try {
-      final uid = supabase.auth.currentUser?.id;
-      if (uid == null) return;
-      final rows = List<Map<String, dynamic>>.from(
-        await supabase
-            .from('opname_entries')
-            .select('session_id, barcode, sector_id, qty_fisik, updated_at')
-            .eq('updated_by', uid)
-            .order('updated_at', ascending: false)
-            .limit(100),
+      // Hitungan terakhir yang diinput user ini (endpoint khusus app HP).
+      final data = await Api.instance.get(
+        '/api/wh/my-counts',
+        query: {'limit': 100},
       );
-
-      final produk = await _names(
-        'master_produk',
-        'barcode',
-        rows.map((r) => r['barcode']),
-      );
-      final sectors = await _names(
-        'sectors',
-        'id',
-        rows.map((r) => r['sector_id']),
-      );
-      final sesi = await _names(
-        'opname_sessions',
-        'id',
-        rows.map((r) => r['session_id']),
-      );
-
-      for (final r in rows) {
-        r['_produk'] = produk[r['barcode'].toString()];
-        r['_sector'] = sectors[r['sector_id'].toString()];
-        r['_sesi'] = sesi[r['session_id'].toString()];
-      }
-      entries = rows;
+      entries = [
+        for (final r in data['items'] as List)
+          {
+            'barcode': r['barcode'],
+            'qty_fisik': r['qty'],
+            'updated_at': r['updated_at'],
+            '_produk': r['name'],
+            '_sector': '${r['zone']} - ${r['sector']}',
+            '_sesi': r['session_name'],
+          },
+      ];
       online = true;
     } catch (e) {
       debugPrint('Gagal load riwayat: $e');
@@ -189,7 +149,7 @@ class RiwayatPageState extends State<RiwayatPage> {
     final d = AppDate.parse(e['updated_at']);
     final qty = e['qty_fisik'];
     final meta = [
-      if ((e['_sector'] ?? '').toString().isNotEmpty) 'Sector ${e['_sector']}',
+      if ((e['_sector'] ?? '').toString().isNotEmpty) e['_sector'],
       if ((e['_sesi'] ?? '').toString().isNotEmpty) e['_sesi'],
       if (d != null) '${AppDate.tanggal(d)} ${AppDate.jam(d)}',
     ].join(' · ');

@@ -1,9 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:audioplayers/audioplayers.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:abwarehouse/api.dart';
 import 'package:abwarehouse/app_theme.dart';
+import 'package:abwarehouse/scan_queue.dart';
 import 'package:abwarehouse/ui_kit.dart';
 
 class Scanner extends StatefulWidget {
@@ -18,7 +19,7 @@ class Scanner extends StatefulWidget {
 }
 
 class _ScannerState extends State<Scanner> {
-  final supabase = Supabase.instance.client;
+  final api = Api.instance;
   final AudioPlayer player = AudioPlayer();
   final MobileScannerController controller = MobileScannerController();
 
@@ -29,7 +30,6 @@ class _ScannerState extends State<Scanner> {
   bool isUploading = false;
   bool online = true;
   String? namaUser;
-  String? role;
 
   List<Map<String, dynamic>> dcList = [];
   String? selectedDcId;
@@ -85,11 +85,15 @@ class _ScannerState extends State<Scanner> {
 
   // ------------------------------------------------------------------ data
 
+  /// User punya akses ke lebih dari 1 DC -> tampilin layar pilih DC dulu.
+  bool get multiDc => dcList.length > 1;
+
   Future<void> init() async {
     setState(() => isLoading = true);
+    namaUser = api.username;
     try {
-      await loadProfile();
       await loadDcs();
+      if (dcList.length == 1) selectedDcId = dcList.first['id'] as String;
       if (selectedDcId != null) await loadSessions();
       online = true;
     } catch (e) {
@@ -99,42 +103,21 @@ class _ScannerState extends State<Scanner> {
     }
     if (widget.initialSession != null) {
       selectedSession = widget.initialSession;
-      // Admin gak punya dc_id di profil -- ambil dari sesinya.
       selectedDcId ??= widget.initialSession!['dc_id']?.toString();
+      await _loadQueue();
     }
     if (mounted) setState(() => isLoading = false);
   }
 
-  Future<void> loadProfile() async {
-    final uid = supabase.auth.currentUser?.id;
-    if (uid == null) return;
-    final data = await supabase
-        .from('profiles')
-        .select()
-        .eq('id', uid)
-        .maybeSingle();
-    namaUser = data?['nama'] ?? supabase.auth.currentUser?.email ?? 'User';
-    role = data?['role'] ?? 'scanner';
-    if (role != 'admin') {
-      selectedDcId = data?['dc_id'];
-    }
-  }
-
   Future<void> loadDcs() async {
-    final data = await supabase.from('dcs').select().order('urutan');
-    dcList = List<Map<String, dynamic>>.from(data);
+    final data = await api.get('/api/wh/dcs') as List;
+    dcList = [for (final d in data) mapDc(d as Map)];
   }
 
   Future<void> loadSessions() async {
     if (selectedDcId == null) return;
     try {
-      final data = await supabase
-          .from('opname_sessions')
-          .select()
-          .eq('dc_id', selectedDcId!)
-          .eq('status', 'aktif')
-          .order('created_at', ascending: false);
-      sessionList = List<Map<String, dynamic>>.from(data);
+      sessionList = await fetchActiveSessions(dcId: selectedDcId);
       online = true;
     } catch (e) {
       debugPrint("Gagal load sesi: $e");
@@ -153,7 +136,7 @@ class _ScannerState extends State<Scanner> {
     if (mounted) setState(() => isLoading = false);
   }
 
-  void pilihSesi(Map<String, dynamic> sesi) {
+  Future<void> pilihSesi(Map<String, dynamic> sesi) async {
     setState(() {
       selectedSession = sesi;
       scannedItems.clear();
@@ -162,6 +145,30 @@ class _ScannerState extends State<Scanner> {
       lastSavedKey = null;
       lastSavedAt = null;
     });
+    await _loadQueue();
+  }
+
+  /// Ambil antrian scan yang belum di-upload buat sesi ini dari HP.
+  Future<void> _loadQueue() async {
+    final id = selectedSession?['id']?.toString();
+    if (id == null) return;
+    final saved = await ScanQueue.load(api.username, id);
+    if (!mounted || selectedSession?['id']?.toString() != id) return;
+    setState(() {
+      scannedItems
+        ..clear()
+        ..addAll(saved);
+    });
+    if (saved.isNotEmpty) {
+      _snack("${saved.length} item hasil scan sebelumnya belum di-upload");
+    }
+  }
+
+  /// Simpan antrian ke HP tiap kali isinya berubah.
+  void _persistQueue() {
+    final id = selectedSession?['id']?.toString();
+    if (id == null) return;
+    ScanQueue.save(api.username, id, Map.of(scannedItems));
   }
 
   List<MapEntry<String, Map<String, dynamic>>> _findExistingByBarcode(
@@ -175,6 +182,9 @@ class _ScannerState extends State<Scanner> {
   /// Cari produk + sector-nya, terus taro di bottom sheet (pending).
   Future<void> scanBarcode(String code, {bool fromCamera = true}) async {
     if (selectedSession == null || pending != null || lookingUp) return;
+    // Portal nyimpen barcode huruf besar semua.
+    code = code.trim().toUpperCase();
+    if (code.isEmpty) return;
 
     if (fromCamera) _playBeep();
 
@@ -194,44 +204,41 @@ class _ScannerState extends State<Scanner> {
         hint = 'Mencari produk $code...';
       });
       try {
-        final data = await supabase
-            .from('master_produk')
-            .select('barcode, nama, satuan')
-            .eq('barcode', code)
-            .maybeSingle();
+        // Cari barcode di sector-sector DC sesi ini (q = pencarian LIKE,
+        // jadi disaring lagi yang barcode-nya persis sama).
+        final kode = code;
+        final data = await api.get(
+          '/api/wh/sessions/${selectedSession!['id']}/rows',
+          query: {'q': kode, 'size': 200},
+        );
+        final rows = [
+          for (final r in data['items'] as List)
+            if ((r['barcode'] ?? '').toString().toUpperCase() == kode &&
+                (r['is_active'] == true || r['qty'] != null))
+              r as Map,
+        ];
 
-        if (data == null) {
-          _snack("Barcode $code gak ketemu di Master Produk");
+        if (rows.isEmpty) {
+          _snack(
+            "Barcode $code gak terdaftar di sector manapun di DC ini. "
+            "Cek Produk Gudang / Struktur Gudang di web.",
+          );
           return;
         }
-        product = data;
+        product = {
+          'barcode': kode,
+          'nama': rows.first['name'],
+          'satuan': rows.first['unit'],
+        };
 
-        final psData = await supabase
-            .from('produk_sectors')
-            .select('sector_id, sectors(nama, zone_id, zones(nama))')
-            .eq('barcode', code);
-
-        sectorOptions = List<Map<String, dynamic>>.from(psData).map((ps) {
-          final sector = ps['sectors'] as Map<String, dynamic>?;
-          final zone = sector?['zones'] as Map<String, dynamic>?;
-          String? clean(dynamic v) {
-            final t = v?.toString().trim() ?? '';
-            return t.isEmpty ? null : t;
-          }
-
-          final zonaNama = clean(zone?['nama']);
-          // Format: "Zona I - I001" (I001 = nama sector).
-          final parts = [
-            if (zonaNama != null) 'Zona $zonaNama',
-            ?clean(sector?['nama']),
-          ];
-          return <String, dynamic>{
-            'sectorId': ps['sector_id'].toString(),
-            'label': parts.isEmpty
-                ? (ps['sector_id']?.toString() ?? '-')
-                : parts.join(' - '),
-          };
-        }).toList();
+        // Format: "Zona I - I001" (I001 = nama sector).
+        sectorOptions = [
+          for (final r in rows)
+            <String, dynamic>{
+              'sectorId': r['sector_id'].toString(),
+              'label': '${r['zone']} - ${r['sector']}',
+            },
+        ];
         online = true;
 
         if (sectorOptions.isEmpty) {
@@ -311,6 +318,7 @@ class _ScannerState extends State<Scanner> {
       pending = null;
       hint = 'Tersimpan! Siap pindai item berikutnya';
     });
+    _persistQueue();
   }
 
   void discardPending() => setState(() {
@@ -368,6 +376,7 @@ class _ScannerState extends State<Scanner> {
       }
       if (lastSavedKey == key) lastSavedKey = newKey;
     });
+    _persistQueue();
   }
 
   Future<void> hapusItem(String key) async {
@@ -390,6 +399,7 @@ class _ScannerState extends State<Scanner> {
         scannedItems.remove(key);
         if (lastSavedKey == key) lastSavedKey = null;
       });
+      _persistQueue();
     }
   }
 
@@ -464,42 +474,49 @@ class _ScannerState extends State<Scanner> {
       return 0;
     }
 
-    final uid = supabase.auth.currentUser?.id;
-    if (uid == null) {
-      _snack("Sesi login gak valid, coba login ulang");
-      return 0;
-    }
-
     setState(() => isUploading = true);
     try {
       final sessionId = selectedSession!['id'];
-      final payload = scannedItems.values.map((item) {
-        return {
-          'session_id': sessionId,
-          'barcode': item['barcode'],
-          'sector_id': item['sectorId'],
-          'qty_fisik': item['qty'],
-          'updated_by': uid,
-          'updated_at': DateTime.now().toUtc().toIso8601String(),
-        };
-      }).toList();
+      final payload = [
+        for (final item in scannedItems.values)
+          {
+            'sector_id': int.parse(item['sectorId'] as String),
+            'barcode': item['barcode'],
+            'qty': item['qty'],
+          },
+      ];
 
-      await supabase
-          .from('opname_entries')
-          .upsert(payload, onConflict: 'session_id,barcode,sector_id');
+      // Semua item masuk sekaligus, atau tidak ada sama sekali kalau ada
+      // yang ditolak server (pesannya nyebut item mana yang bermasalah).
+      final res = await api.post(
+        '/api/wh/sessions/$sessionId/counts/batch',
+        {'items': payload},
+      );
 
-      final jumlah = scannedItems.length;
+      final jumlah = (res['saved'] as num?)?.toInt() ?? scannedItems.length;
       if (mounted) {
         setState(() {
           scannedItems.clear();
           lastSavedKey = null;
           online = true;
         });
+      } else {
+        scannedItems.clear();
       }
+      _persistQueue();
       return jumlah;
+    } on ApiException catch (e) {
+      debugPrint("Gagal upload: $e");
+      // status null = gak nyampe ke server; selain itu server nolak datanya.
+      online = e.status != null;
+      _snack(
+        e.status == null
+            ? "Gagal upload: ${e.message} Data tetap tersimpan di HP."
+            : "Gagal upload: ${e.message}",
+      );
+      return 0;
     } catch (e) {
       debugPrint("Gagal upload: $e");
-      online = false;
       _snack("Gagal upload: $e");
       return 0;
     } finally {
@@ -545,9 +562,9 @@ class _ScannerState extends State<Scanner> {
       title: "Belum di-upload",
       message:
           "Masih ada ${scannedItems.length} produk hasil scan yang belum "
-          "di-upload. Yakin mau keluar? Data ini bakal ilang.",
+          "di-upload. Data tetap tersimpan di HP dan bisa di-upload nanti "
+          "dari sesi ini. Keluar sekarang?",
       confirmLabel: "Keluar",
-      destructive: true,
     );
     if (ok) _exitScanning();
   }
@@ -682,9 +699,9 @@ class _ScannerState extends State<Scanner> {
       );
     }
 
-    if (role == 'admin' && selectedDcId == null) {
+    if (multiDc && selectedDcId == null) {
       return _listScaffold(
-        sub: 'Admin',
+        sub: namaUser ?? '',
         title: 'Pilih DC untuk Scan',
         children: dcList
             .map(
@@ -701,15 +718,15 @@ class _ScannerState extends State<Scanner> {
 
     if (selectedSession == null) {
       return PopScope(
-        canPop: role != 'admin',
+        canPop: !multiDc,
         onPopInvokedWithResult: (didPop, result) {
           if (didPop) return;
-          if (role == 'admin') setState(() => selectedDcId = null);
+          if (multiDc) setState(() => selectedDcId = null);
         },
         child: _listScaffold(
           sub: _dcNama,
           title: 'Pilih Sesi Opname',
-          onBack: role == 'admin'
+          onBack: multiDc
               ? () => setState(() {
                   selectedDcId = null;
                   sessionList.clear();

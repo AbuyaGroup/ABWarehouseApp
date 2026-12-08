@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:abwarehouse/api.dart';
 import 'package:abwarehouse/app_theme.dart';
 import 'package:abwarehouse/ui_kit.dart';
 
@@ -12,63 +12,31 @@ class LoginDcPage extends StatefulWidget {
 }
 
 class _LoginDcPageState extends State<LoginDcPage> {
-  final supabase = Supabase.instance.client;
   final usernameCtrl = TextEditingController();
   final passCtrl = TextEditingController();
   bool loading = false;
   bool obscurePassword = true;
-  String? error;
 
-  // Domain internal buat akun Supabase. User cuma perlu inget user name-nya
-  // doang, domain ini nempel otomatis di belakang layar.
-  static const _emailDomain = 'abuyagroup.com';
-
-  /// Terima input "budi" ATAU "budi@abuyagroup.com" -- dua-duanya jalan.
-  String _buildEmail(String input) {
-    final trimmed = input.trim();
-    if (trimmed.contains('@')) return trimmed;
-    return '$trimmed@$_emailDomain';
-  }
+  // Pesan kalau barusan dikeluarin otomatis (mis. akun dipakai di perangkat
+  // lain / password diganti).
+  String? error = Api.instance.signOutReason;
 
   Future<void> doLogin() async {
+    if (usernameCtrl.text.trim().isEmpty || passCtrl.text.isEmpty) {
+      setState(() => error = 'Username dan password wajib diisi.');
+      return;
+    }
     setState(() {
       loading = true;
       error = null;
     });
 
     try {
-      final auth = await supabase.auth.signInWithPassword(
-        email: _buildEmail(usernameCtrl.text),
-        password: passCtrl.text,
-      );
-
-      final uid = auth.user?.id;
-      if (uid == null) {
-        throw const AuthException('Login gagal. Coba lagi.');
-      }
-
-      final profile = await supabase
-          .from('profiles')
-          .select('role')
-          .eq('id', uid)
-          .maybeSingle();
-
-      // Aplikasi HP hanya untuk scanner.
-      if (profile == null || profile['role'] != 'scanner') {
-        await supabase.auth.signOut();
-
-        if (mounted) {
-          setState(() {
-            error =
-                'Akun ini khusus untuk web. '
-                'Silakan login memakai akun scanner.';
-          });
-        }
-        return;
-      }
-
+      // Login ke abuya-portal. Akun wajib punya izin Input Hitung
+      // (role Checker DC); kalau nggak, Api.login nolak.
       // AuthGate otomatis membuka HomePage setelah login berhasil.
-    } on AuthException catch (e) {
+      await Api.instance.login(usernameCtrl.text, passCtrl.text);
+    } on ApiException catch (e) {
       if (mounted) setState(() => error = e.message);
     } catch (e) {
       if (mounted) setState(() => error = 'Gagal login: $e');

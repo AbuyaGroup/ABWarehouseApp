@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:abwarehouse/api.dart';
+import 'package:abwarehouse/scan_queue.dart';
 
 import 'package:abwarehouse/app_theme.dart';
 import 'package:abwarehouse/ui_kit.dart';
@@ -20,21 +21,29 @@ class AkunPage extends StatelessWidget {
   final bool online;
 
   Future<void> _logout(BuildContext context) async {
+    // Hasil scan yang belum di-upload TIDAK dihapus waktu logout -- tetap
+    // tersimpan di HP dan bisa di-upload lagi setelah login pakai akun ini.
+    final pending = await ScanQueue.pendingTotal(Api.instance.username);
+    if (!context.mounted) return;
     final ok = await showConfirmDialog(
       context,
       title: 'Logout',
-      message: 'Yakin mau keluar dari akun ini?',
+      message: pending == 0
+          ? 'Yakin mau keluar dari akun ini?'
+          : 'Masih ada $pending item hasil scan yang belum di-upload. '
+                'Data itu tetap tersimpan di HP ini dan bisa di-upload '
+                'setelah kamu login lagi pakai akun yang sama.\n\n'
+                'Tetap logout?',
       confirmLabel: 'Logout',
       destructive: true,
     );
     // AuthGate otomatis balik ke LoginDcPage begitu status login berubah.
-    if (ok) await Supabase.instance.client.auth.signOut();
+    if (ok) await Api.instance.logout();
   }
 
   @override
   Widget build(BuildContext context) {
-    final email = Supabase.instance.client.auth.currentUser?.email ?? '-';
-    final username = email.split('@').first;
+    final username = Api.instance.username;
     final inisial = namaUser.trim().isEmpty
         ? '?'
         : namaUser.trim()[0].toUpperCase();
@@ -125,7 +134,9 @@ class AkunPage extends StatelessWidget {
                     divider(),
                     infoRow('Role', (role ?? '-').toUpperCase()),
                     divider(),
-                    infoRow('Email', email, mono: true),
+                    infoRow('Username', username, mono: true),
+                    divider(),
+                    infoRow('Server', apiUrl, mono: true),
                   ],
                 ),
               ),

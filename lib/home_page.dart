@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:abwarehouse/api.dart';
+import 'package:abwarehouse/scan_queue.dart';
 import 'package:abwarehouse/scanner.dart';
 import 'package:abwarehouse/app_theme.dart';
 import 'package:abwarehouse/ui_kit.dart';
@@ -16,8 +17,6 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  final supabase = Supabase.instance.client;
-
   bool loading = true;
   int tab = 0; // 0 Beranda, 1 Riwayat, 2 Akun ("Pindai" = buka kamera)
   final _riwayatKey = GlobalKey<RiwayatPageState>();
@@ -36,55 +35,44 @@ class _HomePageState extends State<HomePage> {
     _load();
   }
 
+  /// session_id -> jumlah item yang masih antre di HP (belum di-upload).
+  Map<String, int> pendingCount = {};
+
   Future<void> _load() async {
     setState(() => loading = true);
+    final api = Api.instance;
+    pendingCount = await ScanQueue.pendingBySession(api.username);
     try {
-      final uid = supabase.auth.currentUser?.id;
-      final profile = uid == null
-          ? null
-          : await supabase
-                .from('profiles')
-                .select()
-                .eq('id', uid)
-                .maybeSingle();
-      namaUser =
-          (profile?['nama'] ?? supabase.auth.currentUser?.email ?? 'User')
-              .toString();
-      role = profile?['role']?.toString();
-      final dcId = profile?['dc_id'];
+      final me = Map<String, dynamic>.from(await api.get('/api/auth/me'));
+      api.user.value = me;
+      namaUser = (me['username'] ?? 'User').toString();
+      role = me['role']?.toString();
 
-      final dcs = List<Map<String, dynamic>>.from(
-        await supabase.from('dcs').select(),
-      );
-      final dcById = {
-        for (final d in dcs) d['id']: (d['nama'] ?? '').toString(),
+      final dcs = [
+        for (final d in await api.get('/api/wh/dcs') as List) mapDc(d as Map),
+      ];
+      dcNama = switch (dcs.length) {
+        0 => '',
+        1 => dcs.first['nama'] as String,
+        _ => '${dcs.length} DC',
       };
-      dcNama = role == 'admin' ? 'Admin' : (dcById[dcId] ?? '');
 
-      var q = supabase.from('opname_sessions').select().eq('status', 'aktif');
-      if (role != 'admin' && dcId != null) q = q.eq('dc_id', dcId);
-      sessions = List<Map<String, dynamic>>.from(
-        await q.order('created_at', ascending: false),
-      );
-      for (final s in sessions) {
-        s['_dcNama'] = dcById[s['dc_id']] ?? '';
-      }
+      sessions = await fetchActiveSessions();
 
+      // Hitung item yang udah diunggah user ini per sesi aktif.
       entryCount = {};
-      if (uid != null && sessions.isNotEmpty) {
-        final entries = await supabase
-            .from('opname_entries')
-            .select('session_id')
-            .eq('updated_by', uid)
-            .inFilter('session_id', sessions.map((s) => s['id']).toList());
-        for (final e in entries) {
+      if (sessions.isNotEmpty) {
+        final ids = sessions.map((s) => s['id']).toSet();
+        final mine = await api.get('/api/wh/my-counts', query: {'limit': 500});
+        for (final e in mine['items'] as List) {
           final id = e['session_id'].toString();
-          entryCount[id] = (entryCount[id] ?? 0) + 1;
+          if (ids.contains(id)) entryCount[id] = (entryCount[id] ?? 0) + 1;
         }
       }
       online = true;
     } catch (e) {
       debugPrint('Gagal load beranda: $e');
+      namaUser = namaUser.isEmpty ? api.username : namaUser;
       online = false;
     }
     if (mounted) setState(() => loading = false);
@@ -382,6 +370,8 @@ class _HomePageState extends State<HomePage> {
                   [
                     if (dc.isNotEmpty) dc,
                     if (dibuat != null) 'dibuat pukul ${AppDate.jam(dibuat)}',
+                    if ((pendingCount[s['id']] ?? 0) > 0)
+                      '${pendingCount[s['id']]} belum di-upload',
                   ].join(' · '),
                   style: AppText.bodySm(),
                 ),
